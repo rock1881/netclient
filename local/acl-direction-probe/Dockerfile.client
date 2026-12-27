@@ -1,0 +1,3 @@
+FROM gravitl/netclient@sha256:bada0e90520265d14dfeee1474e1de63d2553a401d7af670d560fc955de55a6e
+COPY --chmod=755 netclient /root/netclient
+LABEL local.netclient.patch="acl-dnat-v1.8.5"

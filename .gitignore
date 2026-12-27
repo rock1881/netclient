@@ -22,3 +22,6 @@ scripts/hosts.example.txt
 hosts.txt
 scripts/hosts.txt
 vendor/
+
+# Local build artifacts and captured release packages
+.local-artifacts/

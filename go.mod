@@ -11,7 +11,7 @@ require (
 	github.com/gliderlabs/ssh v0.3.8
 	github.com/go-ping/ping v1.2.0
 	github.com/golang-jwt/jwt/v4 v4.5.2
-	github.com/google/nftables v0.3.0
+	github.com/google/nftables v0.3.1-0.20250606091825-8a8ad2be8103
 	github.com/google/uuid v1.6.0
 	github.com/gravitl/netmaker v1.8.5
 	github.com/gravitl/proxy v1.0.0
