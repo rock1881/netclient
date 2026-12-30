@@ -53,6 +53,9 @@ func newFirewall() (firewallController, error) {
 	return manager, errors.New("firewall support not found")
 }
 
+// egressInterface finds the interface towards an egress range; replaced in tests.
+var egressInterface = getInterfaceName
+
 func getInterfaceName(dst net.IPNet) (string, error) {
 	h, err := netlink.NewHandle(0)
 	if err != nil {

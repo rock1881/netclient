@@ -65,6 +65,13 @@ func main() {
 			check(err)
 			var update models.FwUpdate
 			check(json.Unmarshal(b, &update))
+			// Same order as functions.handleFwUpdate.
+			if update.IsEgressGw {
+				check(firewall.SetEgressRoutes("direction-test", update.EgressInfo))
+			}
+			if update.IsIngressGw {
+				check(firewall.ProcessIngressUpdate("direction-test", update.IngressInfo))
+			}
 			firewall.ProcessAclRules("direction-test", &update)
 			fmt.Println("APPLIED")
 		}

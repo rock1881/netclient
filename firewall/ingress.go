@@ -14,6 +14,7 @@ func ProcessIngressUpdate(server string, ingressUpdate map[string]models.Ingress
 	if fwCrtl == nil {
 		return errors.New("firewall is not initialized yet")
 	}
+	refreshInetGuard()
 	ruleTable := fwCrtl.FetchRuleTable(server, ingressTable)
 	for nodeID := range ruleTable {
 		if _, ok := ingressUpdate[nodeID]; !ok {
@@ -29,8 +30,9 @@ func ProcessIngressUpdate(server string, ingressUpdate map[string]models.Ingress
 			slog.Info("setting ingress routes", "network", nodeID)
 			continue
 		} else {
-			oldIngressinfo := rules.extraInfo.(models.IngressInfo)
-			if (len(oldIngressinfo.StaticNodeIps) != len(ingressInfo.StaticNodeIps)) ||
+			// absent after a partial failure
+			oldIngressinfo, applied := rules.extraInfo.(models.IngressInfo)
+			if !applied || (len(oldIngressinfo.StaticNodeIps) != len(ingressInfo.StaticNodeIps)) ||
 				(!reflect.DeepEqual(oldIngressinfo.StaticNodeIps, ingressInfo.StaticNodeIps)) ||
 				(len(oldIngressinfo.Rules) != len(ingressInfo.Rules)) ||
 				(!reflect.DeepEqual(oldIngressinfo.Rules, ingressInfo.Rules)) {

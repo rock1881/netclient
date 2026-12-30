@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 
@@ -17,7 +19,6 @@ import (
 	"github.com/gravitl/netclient/sshserver"
 	"github.com/gravitl/netmaker/logger"
 	"github.com/gravitl/netmaker/models"
-	"github.com/gravitl/netmaker/schema"
 )
 
 // constants needed to manage and create iptable rules
@@ -43,6 +44,7 @@ type iptablesManager struct {
 	ingRules     serverrulestable
 	engressRules serverrulestable
 	aclRules     serverrulestable
+	guardState   string // see inetGuardState
 	mux          sync.Mutex
 }
 
@@ -249,24 +251,16 @@ func (i *iptablesManager) ForwardRule() error {
 // CleanRoutingRules cleans existing iptables resources that we created by the agent
 func (i *iptablesManager) CleanRoutingRules(server, ruleTableName string) {
 	ruleTable := i.FetchRuleTable(server, ruleTableName)
-	defer i.DeleteRuleTable(server, ruleTableName)
 	i.mux.Lock()
-	defer i.mux.Unlock()
-	for _, rulesCfg := range ruleTable {
-		for key, rules := range rulesCfg.rulesMap {
-			for _, rule := range rules {
-				err := i.ipv4Client.DeleteIfExists(rule.table, rule.chain, rule.rule...)
-				if err != nil {
-					logger.Log(1, fmt.Sprintf("failed to delete rule [%s]: %+v, Err: %s", key, rule, err.Error()))
-				}
-				err = i.ipv6Client.DeleteIfExists(rule.table, rule.chain, rule.rule...)
-				if err != nil {
-					logger.Log(1, fmt.Sprintf("failed to delete rule [%s]: %+v, Err: %s", key, rule, err.Error()))
-				}
-			}
-		}
+	for key := range ruleTable {
+		removeEntry(ruleTable, key, i.deleteACL)
 	}
-
+	i.mux.Unlock()
+	if len(ruleTable) == 0 {
+		i.DeleteRuleTable(server, ruleTableName)
+		return
+	}
+	i.SaveRules(server, ruleTableName, ruleTable)
 }
 
 // iptablesManager.CreateChains - creates default chains and rules
@@ -322,6 +316,11 @@ func (i *iptablesManager) CreateChains() error {
 	err = createChain(i.ipv6Client, defaultIpTable, aclOutputRulesChain)
 	if err != nil {
 		logger.Log(1, "failed to create netmaker chain: ", err.Error())
+		return err
+	}
+	// must exist before any rule can jump to it
+	if err := i.programInetGuard(); err != nil {
+		logger.Log(1, "failed to create internet guard chain: ", err.Error())
 		return err
 	}
 	// add jump rules
@@ -491,15 +490,16 @@ func (i *iptablesManager) removeJumpRules() {
 
 // insertEgressForwardAclJumpIfNeeded adds FORWARD -i <egress> -o <netmaker> -j NETMAKER-ACL-FWD for egress ACL (appended).
 // dedupe ensures one rule per interface per address family when multiple ranges share an iface.
+// It reports false if the rule could not be added.
 func (i *iptablesManager) insertEgressForwardAclJumpIfNeeded(
 	client *iptables.IPTables,
 	egressIface string,
 	isIPv4 bool,
 	dedupe map[string]struct{},
 	egressGwRoutes *[]ruleInfo,
-) {
+) bool {
 	if egressIface == "" {
-		return
+		return true
 	}
 	ver := "v6"
 	if isIPv4 {
@@ -507,7 +507,7 @@ func (i *iptablesManager) insertEgressForwardAclJumpIfNeeded(
 	}
 	key := egressIface + "#" + ver
 	if _, ok := dedupe[key]; ok {
-		return
+		return true
 	}
 	dedupe[key] = struct{}{}
 	nmIf := ncutils.GetInterfaceName()
@@ -516,13 +516,15 @@ func (i *iptablesManager) insertEgressForwardAclJumpIfNeeded(
 	client.DeleteIfExists(defaultIpTable, iptableFWDChain, ruleSpec...)
 	if err := client.AppendUnique(defaultIpTable, iptableFWDChain, ruleSpec...); err != nil {
 		logger.Log(1, fmt.Sprintf("failed to add egress FORWARD ACL jump: %v Err: %v ", ruleSpec, err.Error()))
-		return
+		return false
 	}
 	*egressGwRoutes = append(*egressGwRoutes, ruleInfo{
-		table: defaultIpTable,
-		chain: iptableFWDChain,
-		rule:  ruleSpec,
+		isIpv4: isIPv4,
+		table:  defaultIpTable,
+		chain:  iptableFWDChain,
+		rule:   ruleSpec,
 	})
+	return true
 }
 
 // iptablesManager.InsertEgressRoutingRules - inserts egress routes for the GW peers
@@ -532,29 +534,31 @@ func (i *iptablesManager) InsertEgressRoutingRules(server string, egressInfo mod
 	i.mux.Lock()
 	defer i.mux.Unlock()
 	// add jump Rules for egress GW
-	ruleTable[egressInfo.EgressID] = rulesCfg{
-		rulesMap:  make(map[string][]ruleInfo),
-		extraInfo: egressInfo.EgressGWCfg,
-	}
+	replaceEntry(ruleTable, egressInfo.EgressID, rulesCfg{extraInfo: egressInfo.EgressGWCfg}, i.deleteACL)
 	egressGwRoutes := []ruleInfo{}
+	complete := true
 	fwdJumpDedupe := make(map[string]struct{})
 	for _, egressGwRange := range egressInfo.EgressGWCfg.RangesWithMetric {
 		// Check if virtual NAT should be applied first (before checking Nat flag)
 		// This ensures VNAT is applied when switching from direct to virtual mode
 		if vnatInfo, shouldApply := shouldApplyVirtualNat(egressGwRange); shouldApply {
 			logger.Log(0, fmt.Sprintf("Processing virtual NAT-enabled egress range: %s (virtual: %s)", egressGwRange.Network, egressGwRange.VirtualNetwork))
-			egressRangeIface, err := getInterfaceName(config.ToIPNet(egressGwRange.Network))
+			egressRangeIface, err := egressInterface(config.ToIPNet(egressGwRange.Network))
 			if err != nil {
 				logger.Log(0, "failed to get interface name for virtual NAT: ", egressRangeIface, err.Error())
+				complete = false
 			} else {
 				wgInterface := ncutils.GetInterfaceName()
 				vnatRules, err := i.applyVirtualNATRules(egressInfo.EgressID, vnatInfo, egressRangeIface, wgInterface)
+				egressGwRoutes = append(egressGwRoutes, vnatRules...)
 				if err != nil {
 					logger.Log(1, fmt.Sprintf("failed to apply virtual NAT rules: %v", err))
+					complete = complete && errors.Is(err, errVNATUnsupported)
 				} else {
-					egressGwRoutes = append(egressGwRoutes, vnatRules...)
 					logger.Log(0, fmt.Sprintf("Applied virtual NAT rules for egress %s", egressInfo.EgressID))
-					i.insertEgressForwardAclJumpIfNeeded(i.ipv4Client, egressRangeIface, true, fwdJumpDedupe, &egressGwRoutes)
+					if !i.insertEgressForwardAclJumpIfNeeded(i.ipv4Client, egressRangeIface, true, fwdJumpDedupe, &egressGwRoutes) {
+						complete = false
+					}
 					continue
 				}
 			}
@@ -566,9 +570,10 @@ func (i *iptablesManager) InsertEgressRoutingRules(server string, egressInfo mod
 				iptablesClient = i.ipv6Client
 				source = egressInfo.Network6.String()
 			}
-			egressRangeIface, err := getInterfaceName(config.ToIPNet(egressGwRange.Network))
+			egressRangeIface, err := egressInterface(config.ToIPNet(egressGwRange.Network))
 			if err != nil {
 				logger.Log(0, "failed to get interface name: ", egressRangeIface, err.Error())
+				complete = false
 			} else {
 
 				ruleSpec := []string{"-s", source, "-o", egressRangeIface, "-j", "MASQUERADE"}
@@ -581,11 +586,13 @@ func (i *iptablesManager) InsertEgressRoutingRules(server string, egressInfo mod
 				err := iptablesClient.Insert(defaultNatTable, nattablePRTChain, 1, ruleSpec...)
 				if err != nil {
 					logger.Log(1, fmt.Sprintf("failed to add rule: %v, Err: %v ", ruleSpec, err.Error()))
+					complete = false
 				} else {
 					egressGwRoutes = append(egressGwRoutes, ruleInfo{
-						table: defaultNatTable,
-						chain: nattablePRTChain,
-						rule:  ruleSpec,
+						isIpv4: isAddrIpv4(egressGwRange.Network),
+						table:  defaultNatTable,
+						chain:  nattablePRTChain,
+						rule:   ruleSpec,
 					})
 				}
 				// Add Docker-specific rule if egress interface is a Docker network
@@ -594,23 +601,30 @@ func (i *iptablesManager) InsertEgressRoutingRules(server string, egressInfo mod
 					dockerRuleSpec = appendNetmakerCommentToRule(dockerRuleSpec)
 					// Check if DOCKER-USER chain exists, only add rule if it does
 					exists, err := iptablesClient.ChainExists(defaultIpTable, "DOCKER-USER")
-					if err == nil && exists {
+					if err != nil {
+						logger.Log(1, fmt.Sprintf("failed to look up DOCKER-USER: %v", err))
+						complete = false
+					} else if exists {
 						// Delete if exists to avoid duplicates
 						iptablesClient.DeleteIfExists(defaultIpTable, "DOCKER-USER", dockerRuleSpec...)
 						err := iptablesClient.Insert(defaultIpTable, "DOCKER-USER", 1, dockerRuleSpec...)
 						if err != nil {
 							logger.Log(1, fmt.Sprintf("failed to add Docker rule: %v, Err: %v ", dockerRuleSpec, err.Error()))
+							complete = false
 						} else {
 							egressGwRoutes = append(egressGwRoutes, ruleInfo{
-								table: defaultIpTable,
-								chain: "DOCKER-USER",
-								rule:  dockerRuleSpec,
+								isIpv4: isAddrIpv4(egressGwRange.Network),
+								table:  defaultIpTable,
+								chain:  "DOCKER-USER",
+								rule:   dockerRuleSpec,
 							})
 							logger.Log(0, fmt.Sprintf("added Docker network rule for interface: %s", egressRangeIface))
 						}
 					}
 				}
-				i.insertEgressForwardAclJumpIfNeeded(iptablesClient, egressRangeIface, isAddrIpv4(egressGwRange.Network), fwdJumpDedupe, &egressGwRoutes)
+				if !i.insertEgressForwardAclJumpIfNeeded(iptablesClient, egressRangeIface, isAddrIpv4(egressGwRange.Network), fwdJumpDedupe, &egressGwRoutes) {
+					complete = false
+				}
 				defaultIface := config.Netclient().DefaultInterface
 				if egressRangeIface == defaultIface || egressRangeIface == "eth0" {
 					logger.Log(0, fmt.Sprintf("skipping destination-specific egress SNAT rule for %s via default interface %s", egressGwRange.Network, egressRangeIface))
@@ -628,30 +642,35 @@ func (i *iptablesManager) InsertEgressRoutingRules(server string, egressInfo mod
 				err = iptablesClient.Insert(defaultNatTable, nattablePRTChain, 1, additionalRuleSpec...)
 				if err != nil {
 					logger.Log(1, fmt.Sprintf("failed to add additional egress NAT rule: %v, Err: %v ", additionalRuleSpec, err.Error()))
+					complete = false
 				} else {
 					egressGwRoutes = append(egressGwRoutes, ruleInfo{
-						table: defaultNatTable,
-						chain: nattablePRTChain,
-						rule:  additionalRuleSpec,
+						isIpv4: isAddrIpv4(egressGwRange.Network),
+						table:  defaultNatTable,
+						chain:  nattablePRTChain,
+						rule:   additionalRuleSpec,
 					})
 				}
 
 			}
 		} else {
 			// Non-NAT egress: no MASQUERADE path, but LAN -> netmaker still needs ACL in FORWARD.
-			egressRangeIface, err := getInterfaceName(config.ToIPNet(egressGwRange.Network))
+			egressRangeIface, err := egressInterface(config.ToIPNet(egressGwRange.Network))
 			if err != nil {
 				logger.Log(0, "failed to get interface name for non-NAT egress: ", egressRangeIface, err.Error())
+				complete = false
 			} else {
 				iptablesClient := i.ipv4Client
 				if !isAddrIpv4(egressGwRange.Network) {
 					iptablesClient = i.ipv6Client
 				}
-				i.insertEgressForwardAclJumpIfNeeded(iptablesClient, egressRangeIface, isAddrIpv4(egressGwRange.Network), fwdJumpDedupe, &egressGwRoutes)
+				if !i.insertEgressForwardAclJumpIfNeeded(iptablesClient, egressRangeIface, isAddrIpv4(egressGwRange.Network), fwdJumpDedupe, &egressGwRoutes) {
+					complete = false
+				}
 			}
 		}
 	}
-	ruleTable[egressInfo.EgressID].rulesMap[egressInfo.EgressID] = egressGwRoutes
+	finishEntry(ruleTable, egressInfo.EgressID, egressGwRoutes, complete)
 
 	return nil
 }
@@ -691,7 +710,8 @@ func (i *iptablesManager) InsertIngressRoutingRules(server string, ingressInfo m
 			rulesMap: make(map[string][]ruleInfo),
 		}
 	}
-	ingressGwRoutes := []ruleInfo{}
+	ingressGwRoutes := i.deleteACL(ingressRules.rulesMap[staticNodeRules])
+	complete := len(ingressGwRoutes) == 0
 
 	for _, ip := range ingressInfo.StaticNodeIps {
 
@@ -712,11 +732,13 @@ func (i *iptablesManager) InsertIngressRoutingRules(server string, ingressInfo m
 			cnt, ruleSpec...)
 		if err != nil {
 			logger.Log(0, fmt.Sprintf("failed to add rule: %v, Err: %v ", ruleSpec, err.Error()))
+			complete = false
 		} else {
 			ingressGwRoutes = append(ingressGwRoutes, ruleInfo{
-				table: defaultIpTable,
-				chain: aclInputRulesChain,
-				rule:  ruleSpec,
+				isIpv4: v4,
+				table:  defaultIpTable,
+				chain:  aclInputRulesChain,
+				rule:   ruleSpec,
 			})
 		}
 		cnt = i.getLastRuleCnt(defaultIpTable, aclInputRulesChain, v4)
@@ -730,77 +752,35 @@ func (i *iptablesManager) InsertIngressRoutingRules(server string, ingressInfo m
 			cnt, ruleSpec...)
 		if err != nil {
 			logger.Log(0, fmt.Sprintf("failed to add rule: %v, Err: %v ", ruleSpec, err.Error()))
+			complete = false
 		} else {
 			ingressGwRoutes = append(ingressGwRoutes, ruleInfo{
-				table: defaultIpTable,
-				chain: aclInputRulesChain,
-				rule:  ruleSpec,
+				isIpv4: v4,
+				table:  defaultIpTable,
+				chain:  aclInputRulesChain,
+				rule:   ruleSpec,
 			})
 		}
 
 	}
 	for _, rule := range ingressInfo.Rules {
-		if !rule.Allow {
-			continue
+		if rule.Allow {
+			acl := fwRuleToAcl(rule)
+			acl.ID = "ingress:" + ingressInfo.IngressID
+			// The server leaves this gateway's own clients out of AclRules, so
+			// their access to its published ports is derived here.
+			dnat, dnatOK := i.addDNATAclRules(acl)
+			rules, rulesOK := i.insertACL(aclInputRulesChain, acl, nil)
+			ingressGwRoutes = append(append(ingressGwRoutes, dnat...), rules...)
+			complete = complete && dnatOK && rulesOK
 		}
-		iptablesClient := i.ipv4Client
-		if rule.SrcIP.IP.To4() == nil {
-			iptablesClient = i.ipv6Client
-		}
-		rulesSpec := [][]string{}
-		if len(rule.AllowedPorts) > 0 {
-
-			for _, port := range rule.AllowedPorts {
-				if port == "" {
-					continue
-				}
-				ruleSpec := []string{"-s", rule.SrcIP.String()}
-				if rule.DstIP.IP != nil {
-					ruleSpec = append(ruleSpec, "-d", rule.DstIP.String())
-				}
-				if rule.AllowedProtocol.String() != "" && rule.AllowedProtocol != schema.ALL {
-					ruleSpec = append(ruleSpec, "-p", rule.AllowedProtocol.String())
-				}
-				if strings.Contains(port, "-") {
-					port = strings.ReplaceAll(port, "-", ":")
-				}
-				ruleSpec = append(ruleSpec, "--dport", port)
-				ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-				ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-				rulesSpec = append(rulesSpec, ruleSpec)
-			}
-
-		} else {
-			ruleSpec := []string{"-s", rule.SrcIP.String()}
-			if rule.DstIP.IP != nil {
-				ruleSpec = append(ruleSpec, "-d", rule.DstIP.String())
-			}
-			if rule.AllowedProtocol.String() != "" && rule.AllowedProtocol != schema.ALL {
-				ruleSpec = append(ruleSpec, "-p", rule.AllowedProtocol.String())
-			}
-			ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-			ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-			rulesSpec = append(rulesSpec, ruleSpec)
-		}
-		for _, ruleSpec := range rulesSpec {
-			// to avoid duplicate iface route rule,delete if exists
-			iptablesClient.DeleteIfExists(defaultIpTable, aclInputRulesChain, ruleSpec...)
-			err := iptablesClient.Insert(defaultIpTable, aclInputRulesChain, 1, ruleSpec...)
-			if err != nil {
-				logger.Log(1, fmt.Sprintf("failed to add rule: %v, Err: %v ", ruleSpec, err.Error()))
-			} else {
-				ingressGwRoutes = append(ingressGwRoutes, ruleInfo{
-					table: defaultIpTable,
-					chain: aclInputRulesChain,
-					rule:  ruleSpec,
-				})
-			}
-		}
-
 	}
 
 	ingressRules.rulesMap[staticNodeRules] = ingressGwRoutes
-	ingressRules.extraInfo = ingressInfo
+	ingressRules.extraInfo = nil // apply again on the next update
+	if complete {
+		ingressRules.extraInfo = ingressInfo
+	}
 	ruleTable[ingressInfo.IngressID] = ingressRules
 	return nil
 }
@@ -829,9 +809,10 @@ func (i *iptablesManager) AddEgressRoutingRule(server string, egressInfo models.
 
 		ruleTable[egressInfo.EgressID].rulesMap[peer.PeerKey] = []ruleInfo{
 			{
-				table: defaultIpTable,
-				chain: netmakerFilterChain,
-				rule:  ruleSpec,
+				isIpv4: isAddrIpv4(egressInfo.EgressGwAddr.String()),
+				table:  defaultIpTable,
+				chain:  netmakerFilterChain,
+				rule:   ruleSpec,
 			},
 		}
 
@@ -869,155 +850,8 @@ func (i *iptablesManager) AddAclRules(server string, aclRules map[string]models.
 	defer i.SaveRules(server, aclTable, ruleTable)
 	i.mux.Lock()
 	defer i.mux.Unlock()
-	if ruleTable == nil {
-		ruleTable = make(ruletable)
-	}
 	for _, aclRule := range aclRules {
-		rules := i.addDNATAclRules(aclRule)
-		if _, ok := ruleTable[aclRule.ID]; !ok {
-			ruleTable[aclRule.ID] = rulesCfg{
-				rulesMap: make(map[string][]ruleInfo),
-			}
-		}
-		if len(aclRule.IPList) > 0 {
-			allowedIps := []string{}
-			dstAllowedIps := []string{}
-			for _, ip := range aclRule.IPList {
-				allowedIps = append(allowedIps, ip.String())
-			}
-			if len(aclRule.Dst) > 0 {
-				for _, ip := range aclRule.Dst {
-					dstAllowedIps = append(dstAllowedIps, ip.String())
-				}
-			}
-
-			rulesSpec := [][]string{}
-			if len(aclRule.AllowedPorts) > 0 {
-
-				for _, port := range aclRule.AllowedPorts {
-					if port == "" {
-						continue
-					}
-					ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-					if len(dstAllowedIps) > 0 {
-						ruleSpec = append(ruleSpec, "-d", strings.Join(dstAllowedIps, ","))
-					}
-					if aclRule.AllowedProtocol.String() != "" && aclRule.AllowedProtocol != schema.ALL {
-						ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-					}
-					if strings.Contains(port, "-") {
-						port = strings.ReplaceAll(port, "-", ":")
-					}
-					ruleSpec = append(ruleSpec, "--dport", port)
-					//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-					ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-					ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-					rulesSpec = append(rulesSpec, ruleSpec)
-				}
-
-			} else {
-				ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-				if len(dstAllowedIps) > 0 {
-					ruleSpec = append(ruleSpec, "-d", strings.Join(dstAllowedIps, ","))
-				}
-				if aclRule.AllowedProtocol.String() != "" && aclRule.AllowedProtocol != schema.ALL {
-					ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-				}
-				//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-				ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-				ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-				rulesSpec = append(rulesSpec, ruleSpec)
-			}
-
-			for _, ruleSpec := range rulesSpec {
-				err := i.ipv4Client.Insert(defaultIpTable, aclInputRulesChain, 1, ruleSpec...)
-				if err != nil {
-					logger.Log(1, fmt.Sprintf("failed to add rule: %v, Err: %v ", ruleSpec, err.Error()))
-				} else {
-					rules = append(rules, ruleInfo{
-						isIpv4: true,
-						table:  defaultIpTable,
-						chain:  aclInputRulesChain,
-						rule:   ruleSpec,
-					})
-
-				}
-			}
-		}
-
-		if len(aclRule.IP6List) > 0 {
-			allowedIps := []string{}
-			dstAllowedIps := []string{}
-			for _, ip := range aclRule.IP6List {
-				allowedIps = append(allowedIps, ip.String())
-			}
-			if len(aclRule.Dst6) > 0 {
-				for _, ip := range aclRule.Dst6 {
-					dstAllowedIps = append(dstAllowedIps, ip.String())
-				}
-			}
-			rulesSpec := [][]string{}
-			if len(aclRule.AllowedPorts) > 0 {
-
-				for _, port := range aclRule.AllowedPorts {
-					if port == "" {
-						continue
-					}
-					ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-					if len(dstAllowedIps) > 0 {
-						ruleSpec = append(ruleSpec, "-d", strings.Join(dstAllowedIps, ","))
-					}
-					if aclRule.AllowedProtocol.String() != "" && aclRule.AllowedProtocol != schema.ALL {
-						ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-					}
-					if strings.Contains(port, "-") {
-						port = strings.ReplaceAll(port, "-", ":")
-					}
-					ruleSpec = append(ruleSpec, "--dport", port)
-					//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-					ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-					ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-					rulesSpec = append(rulesSpec, ruleSpec)
-				}
-
-			} else {
-				ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-				if len(dstAllowedIps) > 0 {
-					ruleSpec = append(ruleSpec, "-d", strings.Join(dstAllowedIps, ","))
-				}
-				if aclRule.AllowedProtocol.String() != "" && aclRule.AllowedProtocol != schema.ALL {
-					ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-				}
-				//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-				ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-				ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-				rulesSpec = append(rulesSpec, ruleSpec)
-			}
-
-			for _, ruleSpec := range rulesSpec {
-				err := i.ipv6Client.Insert(defaultIpTable, aclInputRulesChain, 1, ruleSpec...)
-				if err != nil {
-					logger.Log(1, fmt.Sprintf("failed to add rule: %v, Err: %v ", ruleSpec, err.Error()))
-				} else {
-					rules = append(rules, ruleInfo{
-						isIpv4: false,
-						table:  defaultIpTable,
-						chain:  aclInputRulesChain,
-						rule:   ruleSpec,
-					})
-
-				}
-			}
-		}
-		if len(rules) > 0 {
-			rCfg := rulesCfg{
-				rulesMap: map[string][]ruleInfo{
-					aclRule.ID: rules,
-				},
-				extraInfo: aclRule,
-			}
-			ruleTable[aclRule.ID] = rCfg
-		}
+		i.applyAclRule(ruleTable, aclRule)
 	}
 }
 
@@ -1026,148 +860,16 @@ func (i *iptablesManager) UpsertAclRule(server string, aclRule models.AclRule) {
 	defer i.SaveRules(server, aclTable, ruleTable)
 	i.mux.Lock()
 	defer i.mux.Unlock()
-	ruleTable[aclRule.ID] = rulesCfg{
-		rulesMap: make(map[string][]ruleInfo),
-	}
-	rules := i.addDNATAclRules(aclRule)
-	if _, ok := ruleTable[aclRule.ID]; !ok {
-		ruleTable[aclRule.ID] = rulesCfg{
-			rulesMap: make(map[string][]ruleInfo),
-		}
-	}
-	if len(aclRule.IPList) > 0 {
-		allowedIps := []string{}
-		dstAllowedIps := []string{}
-		for _, ip := range aclRule.IPList {
-			allowedIps = append(allowedIps, ip.String())
-		}
-		if len(aclRule.Dst) > 0 {
-			for _, ip := range aclRule.Dst {
-				dstAllowedIps = append(dstAllowedIps, ip.String())
-			}
-		}
-		rulesSpec := [][]string{}
-		if len(aclRule.AllowedPorts) > 0 {
-			for _, port := range aclRule.AllowedPorts {
-				if port == "" {
-					continue
-				}
-				ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-				if len(dstAllowedIps) > 0 {
-					ruleSpec = append(ruleSpec, "-d", strings.Join(dstAllowedIps, ","))
-				}
-				if aclRule.AllowedProtocol.String() != "" {
-					ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-				}
-				if strings.Contains(port, "-") {
-					port = strings.ReplaceAll(port, "-", ":")
-				}
-				ruleSpec = append(ruleSpec, "--dport", port)
-				//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-				ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-				ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-				rulesSpec = append(rulesSpec, ruleSpec)
-			}
+	i.applyAclRule(ruleTable, aclRule)
+}
 
-		} else {
-			ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-			if len(dstAllowedIps) > 0 {
-				ruleSpec = append(ruleSpec, "-d", strings.Join(dstAllowedIps, ","))
-			}
-			if aclRule.AllowedProtocol.String() != "" {
-				ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-			}
-			//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-			ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-			ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-			rulesSpec = append(rulesSpec, ruleSpec)
-		}
-		for _, ruleSpec := range rulesSpec {
-			err := i.ipv4Client.Insert(defaultIpTable, aclInputRulesChain, 1, ruleSpec...)
-			if err != nil {
-				logger.Log(1, fmt.Sprintf("failed to add rule: %v, Err: %v ", ruleSpec, err.Error()))
-			} else {
-				rules = append(rules, ruleInfo{
-					isIpv4: true,
-					table:  defaultIpTable,
-					chain:  aclInputRulesChain,
-					rule:   ruleSpec,
-				})
-
-			}
-		}
-
-	}
-	if len(aclRule.IP6List) > 0 {
-		allowedIps := []string{}
-		dstAllowedIps := []string{}
-		for _, ip := range aclRule.IP6List {
-			allowedIps = append(allowedIps, ip.String())
-		}
-		if len(aclRule.Dst6) > 0 {
-			for _, ip := range aclRule.Dst6 {
-				dstAllowedIps = append(dstAllowedIps, ip.String())
-			}
-		}
-		rulesSpec := [][]string{}
-		if len(aclRule.AllowedPorts) > 0 {
-
-			for _, port := range aclRule.AllowedPorts {
-				if port == "" {
-					continue
-				}
-				ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-				if len(dstAllowedIps) > 0 {
-					ruleSpec = append(ruleSpec, "-d", strings.Join(dstAllowedIps, ","))
-				}
-				if aclRule.AllowedProtocol.String() != "" {
-					ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-				}
-				if strings.Contains(port, "-") {
-					port = strings.ReplaceAll(port, "-", ":")
-				}
-				ruleSpec = append(ruleSpec, "--dport", port)
-				//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-				ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-				rulesSpec = append(rulesSpec, ruleSpec)
-			}
-
-		} else {
-			ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-			if len(dstAllowedIps) > 0 {
-				ruleSpec = append(ruleSpec, "-d", strings.Join(dstAllowedIps, ","))
-			}
-			if aclRule.AllowedProtocol.String() != "" {
-				ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-			}
-			//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-			ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-			rulesSpec = append(rulesSpec, ruleSpec)
-		}
-		for _, ruleSpec := range rulesSpec {
-			err := i.ipv6Client.Insert(defaultIpTable, aclInputRulesChain, 1, ruleSpec...)
-			if err != nil {
-				logger.Log(1, fmt.Sprintf("failed to add rule: %v, Err: %v ", ruleSpec, err.Error()))
-			} else {
-				rules = append(rules, ruleInfo{
-					isIpv4: false,
-					table:  defaultIpTable,
-					chain:  aclInputRulesChain,
-					rule:   ruleSpec,
-				})
-			}
-		}
-	}
-	if len(rules) > 0 {
-		rCfg := rulesCfg{
-			rulesMap: map[string][]ruleInfo{
-				aclRule.ID: rules,
-			},
-			extraInfo: aclRule,
-		}
-		ruleTable[aclRule.ID] = rCfg
-	}
-
+// applyAclRule replaces whatever is installed for the policy, so applying the
+// same rule again never leaves duplicates. Called with the manager mutex held.
+func (i *iptablesManager) applyAclRule(ruleTable ruletable, aclRule models.AclRule) {
+	left := i.deleteACL(ruleTable[aclRule.ID].rulesMap[aclRule.ID])
+	dnat, dnatOK := i.addDNATAclRules(aclRule)
+	rules, rulesOK := i.insertACL(aclInputRulesChain, aclRule, nil)
+	ruleTable[aclRule.ID] = aclEntry(aclRule, slices.Concat(left, dnat, rules), len(left) == 0 && dnatOK && rulesOK)
 }
 
 func (i *iptablesManager) DeleteAclRule(server, aclID string) {
@@ -1175,20 +877,7 @@ func (i *iptablesManager) DeleteAclRule(server, aclID string) {
 	defer i.SaveRules(server, aclTable, ruleTable)
 	i.mux.Lock()
 	defer i.mux.Unlock()
-	rulesCfg, ok := ruleTable[aclID]
-	if !ok {
-		return
-	}
-	rules := rulesCfg.rulesMap[aclID]
-	for _, rule := range rules {
-		if rule.isIpv4 {
-			i.ipv4Client.DeleteIfExists(rule.table, rule.chain, rule.rule...)
-		} else {
-			i.ipv6Client.DeleteIfExists(rule.table, rule.chain, rule.rule...)
-		}
-	}
-	delete(ruleTable, aclID)
-
+	removeEntry(ruleTable, aclID, i.deleteACL)
 }
 
 func (i *iptablesManager) AddAclEgressRules(server string, egressInfo models.EgressInfo) {
@@ -1196,163 +885,23 @@ func (i *iptablesManager) AddAclEgressRules(server string, egressInfo models.Egr
 	defer i.SaveRules(server, egressTable, ruleTable)
 	i.mux.Lock()
 	defer i.mux.Unlock()
-	if ruleTable == nil {
-		ruleTable = make(ruletable)
+	egressID := egressAclPrefix + egressInfo.EgressID
+	removeEntry(ruleTable, egressID, i.deleteACL)
+	entry := ruleTable[egressID]
+	for _, aclRule := range egressInfo.EgressFwRules {
+		i.applyEgressAcl(&entry, egressID, aclRule, egressCIDRs(egressInfo.EgressGWCfg))
 	}
-	aclRules := egressInfo.EgressFwRules
-	rCfg := rulesCfg{
-		rulesMap: make(map[string][]ruleInfo),
+	if entry.rulesMap == nil {
+		entry.rulesMap = make(map[string][]ruleInfo) // egress without policies
 	}
-	for _, aclRule := range aclRules {
-		rules := []ruleInfo{}
-		if len(aclRule.IPList) > 0 {
-			allowedIps := []string{}
-			for _, ip := range aclRule.IPList {
-				if ip.IP == nil {
-					continue
-				}
-				allowedIps = append(allowedIps, ip.String())
-			}
-			allowedDstIps := []string{}
-			for _, ip := range aclRule.Dst {
-				if ip.IP == nil {
-					continue
-				}
-				allowedDstIps = append(allowedDstIps, ip.String())
-			}
-			rulesSpec := [][]string{}
-			if len(aclRule.AllowedPorts) > 0 {
+	ruleTable[egressID] = entry
+}
 
-				for _, port := range aclRule.AllowedPorts {
-					if port == "" {
-						continue
-					}
-					ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-					if aclRule.AllowedProtocol.String() != "" && aclRule.AllowedProtocol != schema.ALL {
-						ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-					}
-					if strings.Contains(port, "-") {
-						port = strings.ReplaceAll(port, "-", ":")
-					}
-
-					if len(allowedDstIps) > 0 {
-						ruleSpec = append(ruleSpec, "-d", strings.Join(allowedDstIps, ","))
-					}
-
-					ruleSpec = append(ruleSpec, "--dport", port)
-					//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-					ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-					ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-					rulesSpec = append(rulesSpec, ruleSpec)
-				}
-
-			} else {
-				ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-				if aclRule.AllowedProtocol.String() != "" && aclRule.AllowedProtocol != schema.ALL {
-					ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-				}
-				if len(allowedDstIps) > 0 {
-					ruleSpec = append(ruleSpec, "-d", strings.Join(allowedDstIps, ","))
-				}
-				//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-				ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-				ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-				rulesSpec = append(rulesSpec, ruleSpec)
-			}
-
-			for _, ruleSpec := range rulesSpec {
-				err := i.ipv4Client.Insert(defaultIpTable, aclFwdRulesChain, 1, ruleSpec...)
-				if err != nil {
-					logger.Log(0, fmt.Sprintf("failed to add rule: %v, Err: %v ", ruleSpec, err.Error()))
-				} else {
-					rules = append(rules, ruleInfo{
-						isIpv4: true,
-						table:  defaultIpTable,
-						chain:  aclFwdRulesChain,
-						rule:   ruleSpec,
-					})
-
-				}
-			}
-		}
-
-		if len(aclRule.IP6List) > 0 {
-			allowedIps := []string{}
-			for _, ip := range aclRule.IP6List {
-				if ip.IP == nil {
-					continue
-				}
-				allowedIps = append(allowedIps, ip.String())
-			}
-			allowedDstIps := []string{}
-			for _, ip := range aclRule.Dst6 {
-				if ip.IP == nil {
-					continue
-				}
-				allowedDstIps = append(allowedDstIps, ip.String())
-			}
-			rulesSpec := [][]string{}
-			if len(aclRule.AllowedPorts) > 0 {
-
-				for _, port := range aclRule.AllowedPorts {
-					if port == "" {
-						continue
-					}
-					ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-					if aclRule.AllowedProtocol.String() != "" && aclRule.AllowedProtocol != schema.ALL {
-						ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-					}
-					if strings.Contains(port, "-") {
-						port = strings.ReplaceAll(port, "-", ":")
-					}
-					if len(allowedDstIps) > 0 {
-						ruleSpec = append(ruleSpec, "-d", strings.Join(allowedDstIps, ","))
-					}
-					ruleSpec = append(ruleSpec, "--dport", port)
-					//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-					ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-					ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-					rulesSpec = append(rulesSpec, ruleSpec)
-				}
-
-			} else {
-				ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-				if aclRule.AllowedProtocol.String() != "" && aclRule.AllowedProtocol != schema.ALL {
-					ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-				}
-				if len(allowedDstIps) > 0 {
-					ruleSpec = append(ruleSpec, "-d", strings.Join(allowedDstIps, ","))
-				}
-				//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-				ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-				ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-				rulesSpec = append(rulesSpec, ruleSpec)
-			}
-
-			for _, ruleSpec := range rulesSpec {
-				err := i.ipv6Client.Insert(defaultIpTable, aclFwdRulesChain, 1, ruleSpec...)
-				if err != nil {
-					logger.Log(1, fmt.Sprintf("failed to add rule: %v, Err: %v ", ruleSpec, err.Error()))
-				} else {
-					rules = append(rules, ruleInfo{
-						isIpv4: false,
-						table:  defaultIpTable,
-						chain:  aclFwdRulesChain,
-						rule:   ruleSpec,
-					})
-
-				}
-			}
-		}
-		if len(rules) > 0 {
-			rCfg.rulesMap[aclRule.ID] = rules
-
-		} else {
-			delete(aclRules, aclRule.ID)
-		}
-	}
-	rCfg.extraInfo = aclRules
-	ruleTable[fmt.Sprintf("acl#%s", egressInfo.EgressID)] = rCfg
+// applyEgressAcl is applyAclRule for one policy of an egress ACL entry.
+func (i *iptablesManager) applyEgressAcl(entry *rulesCfg, egressID string, aclRule models.AclRule, egressRanges []net.IPNet) {
+	left := i.deleteACL(entry.rulesMap[aclRule.ID])
+	rules, ok := i.insertACL(aclFwdRulesChain, aclRule, egressRanges)
+	setEgressAcl(entry, aclRule, slices.Concat(left, rules), len(left) == 0 && ok)
 }
 
 func (i *iptablesManager) UpsertAclEgressRule(server, egressID string, aclRule models.AclRule) {
@@ -1360,143 +909,9 @@ func (i *iptablesManager) UpsertAclEgressRule(server, egressID string, aclRule m
 	defer i.SaveRules(server, egressTable, ruleTable)
 	i.mux.Lock()
 	defer i.mux.Unlock()
-	rCfg := ruleTable[egressID]
-	extraInfo := rCfg.extraInfo.(map[string]models.AclRule)
-	rules := []ruleInfo{}
-	if len(aclRule.IPList) > 0 {
-		allowedIps := []string{}
-		for _, ip := range aclRule.IPList {
-			if ip.IP == nil {
-				continue
-			}
-			allowedIps = append(allowedIps, ip.String())
-		}
-		allowedDstIps := []string{}
-		for _, ip := range aclRule.Dst {
-			if ip.IP == nil {
-				continue
-			}
-			allowedDstIps = append(allowedDstIps, ip.String())
-		}
-		rulesSpec := [][]string{}
-		if len(aclRule.AllowedPorts) > 0 {
-			for _, port := range aclRule.AllowedPorts {
-				if port == "" {
-					continue
-				}
-				ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-				if aclRule.AllowedProtocol.String() != "" {
-					ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-				}
-				if strings.Contains(port, "-") {
-					port = strings.ReplaceAll(port, "-", ":")
-				}
-				if len(allowedDstIps) > 0 {
-					ruleSpec = append(ruleSpec, "-d", strings.Join(allowedDstIps, ","))
-				}
-				ruleSpec = append(ruleSpec, "--dport", port)
-				//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-				ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-				ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-				rulesSpec = append(rulesSpec, ruleSpec)
-			}
-
-		} else {
-			ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-			if aclRule.AllowedProtocol.String() != "" {
-				ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-			}
-			if len(allowedDstIps) > 0 {
-				ruleSpec = append(ruleSpec, "-d", strings.Join(allowedDstIps, ","))
-			}
-			//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-			ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-			ruleSpec = appendNetmakerCommentToRule(ruleSpec)
-			rulesSpec = append(rulesSpec, ruleSpec)
-		}
-		for _, ruleSpec := range rulesSpec {
-			err := i.ipv4Client.Insert(defaultIpTable, aclFwdRulesChain, 1, ruleSpec...)
-			if err != nil {
-				logger.Log(1, fmt.Sprintf("failed to add rule: %v, Err: %v ", ruleSpec, err.Error()))
-			} else {
-				rules = append(rules, ruleInfo{
-					isIpv4: true,
-					table:  defaultIpTable,
-					chain:  aclFwdRulesChain,
-					rule:   ruleSpec,
-				})
-
-			}
-		}
-
-	}
-	if len(aclRule.IP6List) > 0 {
-		allowedIps := []string{}
-		for _, ip := range aclRule.IP6List {
-			allowedIps = append(allowedIps, ip.String())
-		}
-		allowedDstIps := []string{}
-		for _, ip := range aclRule.Dst6 {
-			if ip.IP == nil {
-				continue
-			}
-			allowedDstIps = append(allowedDstIps, ip.String())
-		}
-		rulesSpec := [][]string{}
-		if len(aclRule.AllowedPorts) > 0 {
-
-			for _, port := range aclRule.AllowedPorts {
-				if port == "" {
-					continue
-				}
-				ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-				if aclRule.AllowedProtocol.String() != "" {
-					ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-				}
-				if len(allowedDstIps) > 0 {
-					ruleSpec = append(ruleSpec, "-d", strings.Join(allowedDstIps, ","))
-				}
-				if strings.Contains(port, "-") {
-					port = strings.ReplaceAll(port, "-", ":")
-				}
-				ruleSpec = append(ruleSpec, "--dport", port)
-				//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-				ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-				rulesSpec = append(rulesSpec, ruleSpec)
-			}
-
-		} else {
-			ruleSpec := []string{"-s", strings.Join(allowedIps, ",")}
-			if aclRule.AllowedProtocol.String() != "" {
-				ruleSpec = append(ruleSpec, "-p", aclRule.AllowedProtocol.String())
-			}
-			if len(allowedDstIps) > 0 {
-				ruleSpec = append(ruleSpec, "-d", strings.Join(allowedDstIps, ","))
-			}
-			//ruleSpec = append(ruleSpec, "-m", "addrtype", "--dst-type", "LOCAL")
-			ruleSpec = append(ruleSpec, "-j", "ACCEPT")
-			rulesSpec = append(rulesSpec, ruleSpec)
-		}
-		for _, ruleSpec := range rulesSpec {
-			err := i.ipv6Client.Insert(defaultIpTable, aclFwdRulesChain, 1, ruleSpec...)
-			if err != nil {
-				logger.Log(1, fmt.Sprintf("failed to add rule: %v, Err: %v ", ruleSpec, err.Error()))
-			} else {
-				rules = append(rules, ruleInfo{
-					isIpv4: false,
-					table:  defaultIpTable,
-					chain:  aclFwdRulesChain,
-					rule:   ruleSpec,
-				})
-			}
-		}
-	}
-	if len(rules) > 0 {
-		rCfg.rulesMap[aclRule.ID] = rules
-		extraInfo[aclRule.ID] = aclRule
-		rCfg.extraInfo = extraInfo
-		ruleTable[egressID] = rCfg
-	}
+	entry := ruleTable[egressID]
+	i.applyEgressAcl(&entry, egressID, aclRule, trackedEgressCIDRs(ruleTable, egressID))
+	ruleTable[egressID] = entry
 }
 
 func (i *iptablesManager) DeleteAllAclEgressRules(server, egressID string) {
@@ -1504,20 +919,7 @@ func (i *iptablesManager) DeleteAllAclEgressRules(server, egressID string) {
 	defer i.SaveRules(server, egressTable, ruleTable)
 	i.mux.Lock()
 	defer i.mux.Unlock()
-	rulesCfg, ok := ruleTable[egressID]
-	if !ok {
-		return
-	}
-	for _, rules := range rulesCfg.rulesMap {
-		for _, rule := range rules {
-			if rule.isIpv4 {
-				i.ipv4Client.DeleteIfExists(rule.table, rule.chain, rule.rule...)
-			} else {
-				i.ipv6Client.DeleteIfExists(rule.table, rule.chain, rule.rule...)
-			}
-		}
-	}
-	delete(ruleTable, egressID)
+	removeEntry(ruleTable, egressID, i.deleteACL)
 }
 
 func (i *iptablesManager) DeleteAclEgressRule(server, egressID, aclID string) {
@@ -1525,20 +927,12 @@ func (i *iptablesManager) DeleteAclEgressRule(server, egressID, aclID string) {
 	defer i.SaveRules(server, egressTable, ruleTable)
 	i.mux.Lock()
 	defer i.mux.Unlock()
-	rulesCfg, ok := ruleTable[egressID]
+	entry, ok := ruleTable[egressID]
 	if !ok {
 		return
 	}
-	rules := rulesCfg.rulesMap[aclID]
-	for _, rule := range rules {
-		if rule.isIpv4 {
-			i.ipv4Client.DeleteIfExists(rule.table, rule.chain, rule.rule...)
-		} else {
-			i.ipv6Client.DeleteIfExists(rule.table, rule.chain, rule.rule...)
-		}
-	}
-	delete(rulesCfg.rulesMap, aclID)
-	ruleTable[egressID] = rulesCfg
+	setEgressAcl(&entry, models.AclRule{ID: aclID}, i.deleteACL(entry.rulesMap[aclID]), false)
+	ruleTable[egressID] = entry
 }
 
 func (i *iptablesManager) cleanup(table, chain string) {
@@ -1588,7 +982,7 @@ func (i *iptablesManager) clearNetmakerRules(table, chain string) {
 			if len(ruleComponents) > 2 {
 				ruleComponents = ruleComponents[2:]
 			}
-			err = i.ipv4Client.Delete(table, chain, ruleComponents...)
+			err = i.ipv6Client.Delete(table, chain, ruleComponents...)
 			if err != nil {
 				logger.Log(4, "Failed to delete rule: ", rule, err.Error())
 			}
@@ -1631,6 +1025,8 @@ func (i *iptablesManager) DeleteRuleTable(server, ruleTableName string) {
 		delete(i.ingRules, server)
 	case egressTable:
 		delete(i.engressRules, server)
+	case aclTable:
+		delete(i.aclRules, server)
 	}
 }
 
@@ -1676,26 +1072,9 @@ func (i *iptablesManager) RemoveRoutingRules(server, ruletableName, peerKey stri
 		}
 	}
 
-	for _, rules := range rulesTable[peerKey].rulesMap {
-		for _, rule := range rules {
-			// Skip virtual NAT rules as they are handled by removeVirtualNATRules above
-			if strings.HasPrefix(rule.chain, "NM-VNAT-") {
-				continue
-			}
-			err := i.ipv4Client.DeleteIfExists(rule.table, rule.chain, rule.rule...)
-			if err != nil {
-				slog.Debug("failed to del egress rule: ", "error", fmt.Errorf("iptables: error while removing existing %s rules [%v] for %s: %v",
-					rule.table, rule.rule, peerKey, err))
-			}
-			err = i.ipv6Client.DeleteIfExists(rule.table, rule.chain, rule.rule...)
-			if err != nil {
-				slog.Debug("failed to del egress rule: ", "error", fmt.Errorf("iptables: error while removing existing %s rules [%v] for %s: %v",
-					rule.table, rule.rule, peerKey, err))
-			}
-		}
-
+	if !removeEntry(rulesTable, peerKey, i.deleteACL) {
+		return errors.New("some rules could not be deleted for: " + peerKey)
 	}
-	delete(rulesTable, peerKey)
 	return nil
 }
 
@@ -1743,6 +1122,9 @@ func (i *iptablesManager) FlushAll() {
 	i.cleanup(defaultIpTable, aclInputRulesChain)
 	i.cleanup(defaultIpTable, aclFwdRulesChain)
 	i.cleanup(defaultIpTable, aclOutputRulesChain)
+	// after the chains that jump to it
+	i.cleanup(defaultIpTable, inetGuardChain)
+	i.guardState = ""
 	i.cleanup(defaultIpTable, netmakerFilterChain)
 	i.cleanup(defaultNatTable, netmakerNatChain)
 	slog.Debug("[pqc] firewall flush: done")
@@ -1795,7 +1177,11 @@ func (i *iptablesManager) checkNETMAPSupport(ipv4 bool) bool {
 	return false
 }
 
-// applyVirtualNATRules applies virtual NAT rules for an egress gateway using iptables
+// errVNATUnsupported is a failure that retrying cannot resolve.
+var errVNATUnsupported = errors.New("virtual NAT is not supported")
+
+// applyVirtualNATRules applies virtual NAT rules for an egress gateway using iptables.
+// The rules installed before a failure are returned along with the error.
 func (i *iptablesManager) applyVirtualNATRules(egressID string, vnatInfo *virtualNatInfo, egressRangeIface string, wgInterface string) ([]ruleInfo, error) {
 	var rules []ruleInfo
 
@@ -1812,7 +1198,7 @@ func (i *iptablesManager) applyVirtualNATRules(egressID string, vnatInfo *virtua
 
 	// Check NETMAP support
 	if !i.checkNETMAPSupport(isIPv4) {
-		return nil, fmt.Errorf("virtual NAT requires NETMAP target, but it is not supported in iptables. Please use nftables or ensure NETMAP is available")
+		return nil, fmt.Errorf("%w: the NETMAP target is not available in iptables", errVNATUnsupported)
 	}
 
 	// Calculate real range window (same prefix length as virtual range)
@@ -1861,7 +1247,7 @@ func (i *iptablesManager) applyVirtualNATRules(egressID string, vnatInfo *virtua
 
 		err = client.Append(defaultNatTable, postroutingChain, postroutingRule...)
 		if err != nil {
-			return nil, fmt.Errorf("failed to add postrouting MASQUERADE rule: %w", err)
+			return rules, fmt.Errorf("failed to add postrouting MASQUERADE rule: %w", err)
 		}
 		rules = append(rules, ruleInfo{
 			table:  defaultNatTable,
@@ -1873,12 +1259,14 @@ func (i *iptablesManager) applyVirtualNATRules(egressID string, vnatInfo *virtua
 		// IPv6 implementation (similar structure)
 		// TODO: Implement IPv6 support
 		logger.Log(1, "IPv6 virtual NAT not yet implemented for iptables")
-		return nil, fmt.Errorf("IPv6 virtual NAT not yet implemented")
+		return nil, fmt.Errorf("%w for IPv6 yet", errVNATUnsupported)
 	}
 
 	// Add jump rules from base chains to per-egress chains
-	if err := i.addVNATJumpRules(client, preroutingChain, postroutingChain, isIPv4); err != nil {
-		return nil, fmt.Errorf("failed to add vnat jump rules: %w", err)
+	jumps, err := i.addVNATJumpRules(client, preroutingChain, postroutingChain, isIPv4)
+	rules = append(rules, jumps...)
+	if err != nil {
+		return rules, fmt.Errorf("failed to add vnat jump rules: %w", err)
 	}
 
 	logger.Log(0, fmt.Sprintf("Applied virtual NAT rules for egress %s: %s -> %s", egressID, vnatInfo.virtualRange.String(), realWindow.String()))
@@ -1894,32 +1282,20 @@ func (i *iptablesManager) deleteVNATChains(client *iptables.IPTables, prerouting
 	client.DeleteChain(defaultNatTable, postroutingChain)
 }
 
-// addVNATJumpRules adds jump rules from base chains to per-egress NAT chains.
-func (i *iptablesManager) addVNATJumpRules(client *iptables.IPTables, preroutingChain, postroutingChain string, ipv4 bool) error {
-	// Jump from PREROUTING to per-egress prerouting chain
-	jumpRulePR := []string{"-j", preroutingChain}
-	jumpRulePR = appendNetmakerCommentToRule(jumpRulePR)
-	// Check if jump rule already exists
-	exists, err := client.Exists(defaultNatTable, "PREROUTING", jumpRulePR...)
-	if err == nil && !exists {
-		err = client.Insert(defaultNatTable, "PREROUTING", 1, jumpRulePR...)
-		if err != nil {
-			return fmt.Errorf("failed to add prerouting jump rule: %w", err)
+// addVNATJumpRules adds jump rules from base chains to per-egress NAT chains. It
+// returns those in place, also when it fails.
+func (i *iptablesManager) addVNATJumpRules(client *iptables.IPTables, preroutingChain, postroutingChain string, ipv4 bool) (jumps []ruleInfo, err error) {
+	for _, jump := range []struct{ base, target string }{
+		{"PREROUTING", preroutingChain},
+		{nattablePRTChain, postroutingChain},
+	} {
+		rule := appendNetmakerCommentToRule([]string{"-j", jump.target})
+		if err := client.InsertUnique(defaultNatTable, jump.base, 1, rule...); err != nil {
+			return jumps, fmt.Errorf("failed to add %s jump rule: %w", jump.base, err)
 		}
+		jumps = append(jumps, ruleInfo{isIpv4: ipv4, table: defaultNatTable, chain: jump.base, rule: rule})
 	}
-
-	// Jump from POSTROUTING to per-egress postrouting chain
-	jumpRulePO := []string{"-j", postroutingChain}
-	jumpRulePO = appendNetmakerCommentToRule(jumpRulePO)
-	exists, err = client.Exists(defaultNatTable, nattablePRTChain, jumpRulePO...)
-	if err == nil && !exists {
-		err = client.Insert(defaultNatTable, nattablePRTChain, 1, jumpRulePO...)
-		if err != nil {
-			return fmt.Errorf("failed to add postrouting jump rule: %w", err)
-		}
-	}
-
-	return nil
+	return jumps, nil
 }
 
 // removeVirtualNATRules removes virtual NAT rules for an egress gateway

@@ -1,0 +1,22 @@
+# Multi-arch runtime image around the binaries built by .github/workflows/publish.yml:
+#   dist/netclient-linux-amd64, dist/netclient-linux-arm64
+# Same layout and packages as ./Dockerfile, so it is a drop-in replacement.
+FROM alpine:3.25.0
+ARG TARGETARCH
+
+WORKDIR /root/
+
+RUN apk add --no-cache --update \
+        bash \
+        iproute2 \
+        wireguard-tools \
+        openresolv \
+        iptables \
+        ip6tables \
+        nftables
+
+COPY --chmod=0755 dist/netclient-linux-${TARGETARCH} ./netclient
+COPY --chmod=0755 scripts/netclient.sh .
+RUN ln -s /root/netclient /usr/bin/netclient
+
+ENTRYPOINT ["/bin/bash", "./netclient.sh"]

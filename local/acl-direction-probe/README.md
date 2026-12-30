@@ -21,6 +21,10 @@ Use the existing persistent /etc/netclient for an enrolled host. Keep the
 previous host network mode and privileges. Start /root/netclient daemon and
 check the interface identity and address before retiring the old container.
 
+Published builds come from `.github/workflows/publish.yml`: static amd64/arm64
+binaries and the multi-arch image `ghcr.io/rock1881/netclient`, assembled by
+`Dockerfile.release` from the same binaries.
+
 ## Run isolated tests
 
 The probe calls the production firewall package. Its initialization resets
@@ -37,6 +41,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o .local-artifacts/acl-direction
 docker build --platform linux/amd64 -t local/netclient-acl-probe:v1.8.5 -f local/acl-direction-probe/Dockerfile .
 python3 local/acl-direction-probe/test.py
 python3 local/acl-direction-probe/dnat_test.py
+python3 local/acl-direction-probe/guard_test.py
 ```
 
 The directional test checks TCP, UDP, ICMP, replies and reverse new flows
@@ -60,12 +65,37 @@ Run `python3 local/acl-direction-probe/dnat_test.py` after rebuilding the probe 
 `ACL_DIRECTION_LOCAL_ADDRESS` supplies the router's own mesh IP in the test;
 `SIGHUP` reloads the fixture through `firewall.ProcessAclRules`.
 
+## Internet egress guard
+
+A rule whose destination is `0.0.0.0/0` or `::/0` grants the public internet, not
+every network the host can forward to. It jumps to `NETMAKER-INET-GUARD`, which
+RETURNs reserved, private and mesh destinations to the calling chain and ACCEPTs
+the rest. Explicit CIDR rules in the calling chain therefore keep working in any
+order; without one, the packet reaches that chain's DROP.
+
+- In `NETMAKER-ACL-IN` such a rule also excludes the host's own addresses.
+- Such a rule never authorizes a published (DNAT) port.
+- A rule without any destination is an "all resources" policy. It is accepted in
+  `NETMAKER-ACL-IN`; in `NETMAKER-ACL-FWD` it covers the internet plus the ranges
+  the gateway advertises.
+- A rule that names destinations only in one family grants nothing in the other.
+
+`guard_test.py` sends real IPv4/IPv6 packets through both backends with the policy
+an unpatched server would deliver. Set `PROBE_IMAGE` to test another probe image.
+The rule lifecycle runs against the kernel in a private network namespace:
+
+```sh
+go test -c -o firewall.test ./firewall
+sudo unshare -n env NETCLIENT_KERNEL_TEST=1 ./firewall.test -test.run Kernel -test.v
+```
+
 ## DNAT behavior
 
 Docker translates the destination before the filter/FORWARD hook, so ordinary
 INPUT ACLs for a mesh address do not protect or authorize a published container
 port. `firewall/acl_dnat_linux.go` derives extra FORWARD rules from the existing
-per-device ACL. They require ingress on the mesh interface, the allowed source,
+per-device ACL and, for config-file clients of this gateway, from the ingress rules
+(the server leaves those clients out of the ACLs). They require ingress on the mesh interface, the allowed source,
 DNAT in the original direction, and the original destination matching a local
 mesh address. Protocol and port restrictions apply to the original published
 port, not the container's translated port. Rules return to the host FORWARD chain

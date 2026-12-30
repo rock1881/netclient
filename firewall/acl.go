@@ -21,12 +21,18 @@ func ApplyDesktopACLDefaults() {
 	logger.Log(0, "desktop ACL: default deny inbound/forward (server FW rules skipped)")
 }
 
+// aclRuleChanged reports whether an installed rule differs from the desired one.
+func aclRuleChanged(installed, desired models.AclRule) bool {
+	return !reflect.DeepEqual(installed, desired)
+}
+
 func ProcessAclRules(server string, fwUpdate *models.FwUpdate) {
 	fwMutex.Lock()
 	defer fwMutex.Unlock()
 	if fwCrtl == nil {
 		return
 	}
+	refreshInetGuard()
 	if fwUpdate.AllowAll {
 		fwCrtl.ChangeACLInTarget(targetAccept)
 		fwCrtl.ChangeACLFwdTarget(targetAccept)
@@ -52,18 +58,7 @@ func ProcessAclRules(server string, fwUpdate *models.FwUpdate) {
 			if ruleCfg.extraInfo != nil {
 				localAclRule = ruleCfg.extraInfo.(models.AclRule)
 			}
-			if (len(localAclRule.IPList) != len(aclRule.IPList)) ||
-				(!reflect.DeepEqual(localAclRule.IPList, aclRule.IPList)) ||
-				(len(localAclRule.IP6List) != len(aclRule.IP6List)) ||
-				(!reflect.DeepEqual(localAclRule.IP6List, aclRule.IP6List)) ||
-				(len(localAclRule.Dst) != len(aclRule.Dst)) ||
-				(!reflect.DeepEqual(localAclRule.Dst, aclRule.Dst)) ||
-				(len(localAclRule.Dst6) != len(aclRule.Dst6)) ||
-				(!reflect.DeepEqual(localAclRule.Dst6, aclRule.Dst6)) ||
-				(len(localAclRule.AllowedPorts) != len(aclRule.AllowedPorts)) ||
-				(!reflect.DeepEqual(localAclRule.AllowedPorts, aclRule.AllowedPorts)) ||
-				(aclRule.AllowedProtocol != localAclRule.AllowedProtocol) ||
-				(localAclRule.Direction != aclRule.Direction) {
+			if aclRuleChanged(localAclRule, aclRule) {
 				fwCrtl.DeleteAclRule(server, aclRule.ID)
 				fwCrtl.UpsertAclRule(server, aclRule)
 			}

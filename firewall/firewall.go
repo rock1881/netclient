@@ -16,6 +16,9 @@ type rulesCfg struct {
 	isIpv4    bool
 	rulesMap  map[string][]ruleInfo
 	extraInfo interface{}
+	// incomplete marks a routing entry whose rules differ from extraInfo because
+	// some could not be installed or deleted; it is rebuilt on the next update.
+	incomplete bool
 }
 
 type ruleInfo struct {
@@ -84,6 +87,14 @@ type firewallController interface {
 	SaveRules(server, ruleTableName string, ruleTable ruletable)
 	// FlushAll - clears all rules from netmaker chains and deletes the chains
 	FlushAll()
+}
+
+// refreshInetGuard lets backends with an internet guard chain pick up changed mesh
+// ranges before rules that rely on it are applied. Called with fwMutex held.
+func refreshInetGuard() {
+	if guard, ok := fwCrtl.(interface{ refreshInetGuard() }); ok {
+		guard.refreshInetGuard()
+	}
 }
 
 // Init - initialises the firewall controller,return a close func to flush all rules
